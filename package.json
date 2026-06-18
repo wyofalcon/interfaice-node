@@ -1,0 +1,24 @@
+{
+  "name": "interfaice-node",
+  "version": "0.1.0",
+  "description": "INTERFaiCE node client: turn a spare desktop into a synthetic-conversation worker for the fraud-defense compute fleet.",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "tsx src/main.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "dotenv": "16.4.5",
+    "ws": "8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.10.5",
+    "@types/ws": "8.5.13",
+    "tsx": "4.19.2",
+    "typescript": "5.7.2"
+  }
+}
