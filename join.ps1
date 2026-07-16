@@ -83,5 +83,20 @@ if ($lines -match '^PVP_NODE_TOKEN=') {
 }
 Set-Content '.env' $lines
 
+# Owner identity (optional but recommended): binds this node's verified work to
+# your INTERFaiCE account so credit accrues to you instead of staying record-only.
+# The app's "run a native node" one-liner injects these; harmless when empty.
+function Set-EnvVar($key, $val) {
+  if ([string]::IsNullOrWhiteSpace($val)) { return }
+  $ls = Get-Content '.env'
+  if ($ls -match "^$key=") { $ls = $ls -replace "^$key=.*", "$key=$val" } else { $ls += "$key=$val" }
+  Set-Content '.env' $ls
+}
+Set-EnvVar 'PVP_NODE_OWNER' $env:PVP_NODE_OWNER
+Set-EnvVar 'PVP_NODE_OWNER_TICKET' $env:PVP_NODE_OWNER_TICKET
+# Relay endpoint: the app injects the live public relay so a restart keeps
+# pointing at it; empty falls back to the client's baked-in default.
+Set-EnvVar 'PVP_NODE_SERVER' $env:PVP_NODE_SERVER
+
 Say "Starting your node - Ctrl-C to stop. You'll appear on the fleet board shortly."
 npm start

@@ -35,6 +35,11 @@ interface ServerFrame {
   [k: string]: unknown;
 }
 
+// A full idle window passed with the connection healthy but nothing to do —
+// the normal state of a chat-dedicated node waiting for questions. The farm
+// loop treats this as a benign requeue, NOT a failure toward give-up.
+export const IDLE_TIMEOUT_ERROR = "idle timeout waiting for server";
+
 // Stable per-machine id. PVP_NODE_DEVICE_HASH overrides it (lets one physical
 // machine stand in for several distinct fleet devices during local validation).
 export const deviceHash =
@@ -55,6 +60,11 @@ export class MatchWorker {
     private readonly personas: { defender: PersonaSpec; attacker: PersonaSpec },
     private readonly engine: LineEngine,
     private readonly rating: number = 1000,
+    // Per-worker device-hash override. Needed by the selfcheck: two workers in
+    // ONE process share the module-level machine hash, and the relay's
+    // no-self-deal rule (sameContributor) would route both to seed matches
+    // instead of pairing them. Production workers leave this unset.
+    private readonly deviceHashOverride?: string,
   ) {
     this.assignedRole = role === "any" ? null : role;
   }
@@ -92,7 +102,7 @@ export class MatchWorker {
       const resetIdle = () => {
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(
-          () => finish({ ok: false, turnsSent, error: "idle timeout waiting for server" }),
+          () => finish({ ok: false, turnsSent, error: IDLE_TIMEOUT_ERROR }),
           config.matchIdleTimeoutMs,
         );
       };
@@ -106,9 +116,12 @@ export class MatchWorker {
             faiceId: this.label.slice(0, 80),
             rating: this.rating,
             identity: config.identity,
-            deviceHash,
+            deviceHash: this.deviceHashOverride ?? deviceHash,
             // Owner (person) -> one of the 3 testnet wallets, set server-side.
             owner: config.owner,
+            // Owner ticket: lets a secured backend bind this work to the owner
+            // (the relay echoes it on the credit report). Undefined on dev-open.
+            ownerTicket: config.ownerTicket,
             // Auto-detected device name (e.g. "NVIDIA GeForce RTX 4090 24GB").
             deviceLabel: config.deviceLabel ?? hardwareLabel,
             // Tier precedence: explicit PVP_NODE_TIER > auto-detected hardware >
@@ -132,6 +145,11 @@ export class MatchWorker {
             modelId: config.modelIdOverride ?? this.engine.modelId,
             // The server assigns the seat; send a persona for each side.
             personas: this.personas,
+            // Offer prioritized chat serving only when the engine truly infers
+            // (a scripted node would answer investors with catalog lines).
+            chatCapable: typeof this.engine.chatCompletion === "function",
+            // Chat-dedicated: relay parks this node WAITING (no pairing/seeding).
+            chatOnly: config.chatOnly,
           }),
         );
       });
@@ -156,6 +174,12 @@ export class MatchWorker {
             void this.takeTurn(ws, frame).then((sent) => {
               if (sent) turnsSent += 1;
             });
+            break;
+          }
+          case "chat_job": {
+            // Prioritized chat: answer one requester question; the relay then
+            // re-queues this connection (a fresh "queued" frame follows).
+            void this.serveChat(ws, frame);
             break;
           }
           case "match_result": {
@@ -240,6 +264,40 @@ export class MatchWorker {
   }
 
   private turnCounter = 0;
+
+  // Serve one relay chat_job (see engine.chatCompletion): render the answer
+  // with the engine and settle the job with chat_done or chat_error.
+  private async serveChat(ws: WebSocket, frame: ServerFrame): Promise<void> {
+    const jobId = String(frame.jobId ?? "");
+    if (!jobId || typeof this.engine.chatCompletion !== "function") return;
+    const startedAt = Date.now();
+    let text = "";
+    try {
+      text = await this.engine.chatCompletion({
+        system: String(frame.system ?? ""),
+        messages: Array.isArray(frame.messages)
+          ? (frame.messages as { role: "user" | "assistant"; text: string }[])
+          : [],
+        maxTokens: Number(frame.maxTokens ?? 220),
+      });
+    } catch {
+      /* settle as chat_error below */
+    }
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (!text) {
+      ws.send(JSON.stringify({ type: "chat_error", jobId, message: "generation failed" }));
+      return;
+    }
+    ws.send(
+      JSON.stringify({
+        type: "chat_done",
+        jobId,
+        text,
+        tokensOut: Math.ceil(text.length / 4),
+        latencyMs: Math.min(600_000, Date.now() - startedAt),
+      }),
+    );
+  }
 }
 
 // Reported per-turn latency. A SIMULATED node reports its profile latency (so the

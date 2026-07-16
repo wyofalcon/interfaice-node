@@ -2,7 +2,7 @@ import os from "node:os";
 import { config } from "./config.js";
 import { ATTACKER_PERSONAS, DEFENDER_PERSONAS } from "./catalogs.js";
 import { resolveEngine } from "./engine.js";
-import { MatchWorker, deviceHash, type MatchSummary } from "./worker.js";
+import { MatchWorker, deviceHash, IDLE_TIMEOUT_ERROR, type MatchSummary } from "./worker.js";
 import { runLabelLoop } from "./labeler.js";
 import { hardware, hardwareTier, hardwareLabel } from "./hardware.js";
 
@@ -120,6 +120,12 @@ async function runSlot(
       stats.played += 1;
       stats.secondsWasted += result.attackerSecondsWasted ?? 0;
       stats.computeCredit += result.computeCredit ?? 0;
+    } else if (result.error === IDLE_TIMEOUT_ERROR) {
+      // Quiet queue (no match seeded, no chat question in a full idle window).
+      // The server is up — a chat-dedicated node idles like this all day, so
+      // requeue without counting toward give-up.
+      await sleep(config.requeueDelayMs);
+      continue;
     } else {
       stats.failed += 1;
       // Persistent failure (server down) shouldn't spin: back off harder.
@@ -143,6 +149,8 @@ function logResult(label: string, personaName: string, r: MatchSummary): void {
         `wasted=${r.attackerSecondsWasted}s turns=${r.turnsSent} judge=${r.judgeVerdict} ` +
         `outcome=${r.outcome} xp=${r.xp} computeCredit=${r.computeCredit}${r.mintLive ? " (LIVE MINT)" : ""}`,
     );
+  } else if (r.error === IDLE_TIMEOUT_ERROR) {
+    console.log(`[pvp-node] ${label}: idle window elapsed (queue quiet) — requeueing`);
   } else {
     console.log(`[pvp-node] ${label} (${personaName}): FAILED — ${r.error}`);
   }

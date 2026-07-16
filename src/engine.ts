@@ -29,6 +29,15 @@ export interface LineEngine {
   readonly capabilityTier?: CapabilityTier;
   readonly benchmarkTokensPerSec?: number;
   renderLine(ctx: TurnContext): Promise<string>;
+  /** Optional: serve one prioritized chat job (relay chat_job). The system
+   *  prompt is ALWAYS the relay's curated pack, never requester text. Only
+   *  engines that really infer implement it; scripted stays undefined, so the
+   *  worker never offers chatCapable on a scripted node. */
+  chatCompletion?(args: {
+    system: string;
+    messages: { role: "user" | "assistant"; text: string }[];
+    maxTokens: number;
+  }): Promise<string>;
 }
 
 export class ScriptedEngine implements LineEngine {
@@ -128,6 +137,37 @@ export class OllamaEngine implements LineEngine {
     if (!res.ok) throw new Error(`ollama http ${res.status}`);
     const body = (await res.json()) as { message?: { content?: string } };
     return body.message?.content ?? "";
+  }
+
+  // Prioritized chat serving (relay chat_job). Non-streaming: Ollama answers
+  // fast enough on an operated box that the requester-side spinner suffices.
+  async chatCompletion(args: {
+    system: string;
+    messages: { role: "user" | "assistant"; text: string }[];
+    maxTokens: number;
+  }): Promise<string> {
+    const messages = [
+      { role: "system", content: args.system.slice(0, 8000) },
+      ...args.messages.map((m) => ({
+        role: m.role === "assistant" ? "assistant" : "user",
+        content: String(m.text ?? "").slice(0, 500),
+      })),
+    ];
+    const res = await fetch(`${this.baseUrl}/api/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: this.modelId,
+        stream: false,
+        messages,
+        options: { num_predict: Math.min(400, Math.max(16, args.maxTokens)), temperature: 0.4 },
+      }),
+      signal: AbortSignal.timeout(config.ollamaTimeoutMs),
+    });
+    if (!res.ok) throw new Error(`ollama http ${res.status}`);
+    const body = (await res.json()) as { message?: { content?: string } };
+    const text = body.message?.content ?? "";
+    return text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim().slice(0, 4000);
   }
 }
 

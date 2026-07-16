@@ -106,13 +106,27 @@ if [ -z "$TOKEN" ]; then
   exit 0
 fi
 
-# Write the token into .env (portable, no sed -i).
-if grep -q '^PVP_NODE_TOKEN=' .env; then
-  tmp="$(mktemp)"
-  sed "s|^PVP_NODE_TOKEN=.*|PVP_NODE_TOKEN=${TOKEN}|" .env > "$tmp" && mv "$tmp" .env
-else
-  printf '\nPVP_NODE_TOKEN=%s\n' "$TOKEN" >> .env
-fi
+# Upsert a KEY=VALUE into .env (portable, no sed -i). Empty value = skip.
+upsert_env() {
+  local key="$1" val="$2" tmp
+  [ -z "$val" ] && return 0
+  if grep -q "^${key}=" .env; then
+    tmp="$(mktemp)"
+    sed "s|^${key}=.*|${key}=${val}|" .env > "$tmp" && mv "$tmp" .env
+  else
+    printf '\n%s=%s\n' "$key" "$val" >> .env
+  fi
+}
+
+upsert_env PVP_NODE_TOKEN "$TOKEN"
+# Owner identity (optional but recommended): binds this node's verified work to
+# your INTERFaiCE account so credit accrues to you instead of staying record-only.
+# The app's "run a native node" one-liner injects these; harmless when empty.
+upsert_env PVP_NODE_OWNER "${PVP_NODE_OWNER:-}"
+upsert_env PVP_NODE_OWNER_TICKET "${PVP_NODE_OWNER_TICKET:-}"
+# Relay endpoint: the app injects the live public relay so a restart keeps
+# pointing at it; empty falls back to the client's baked-in default.
+upsert_env PVP_NODE_SERVER "${PVP_NODE_SERVER:-}"
 
 say "Starting your node — Ctrl-C to stop. You'll appear on the fleet board shortly."
 exec npm start

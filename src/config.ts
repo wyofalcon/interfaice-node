@@ -38,7 +38,7 @@ function tier(name: string): CapabilityTier | undefined {
 
 export const config = {
   // ws:// or wss:// URL of the pvp-server /match endpoint.
-  serverUrl: process.env.PVP_NODE_SERVER ?? "wss://hint-optional-cheaper-gary.trycloudflare.com/match",
+  serverUrl: process.env.PVP_NODE_SERVER ?? "wss://api.interfaice.org/match",
 
   // JOIN token for a hosted/authed relay (the operator hands this out with the
   // relay URL). Empty for a local relay with auth off. Sent as ?token= on the
@@ -79,15 +79,32 @@ export const config = {
   // to an identity (the server attests but won't Sybil-bind; see rewards.ts).
   identity: process.env.PVP_NODE_IDENTITY || undefined,
 
-  // The PERSON who owns this device (e.g. "nolan"|"francisco"|"jacob"). The
-  // server maps owner -> one of 3 testnet wallets, so earnings accrue per-person.
-  // Without it the device is attested + record-only credited but not wallet-bound.
+  // The PERSON who owns this device. This is the node's MyFaice identity: the
+  // PWA / Android app issues it (myface-id), and the competitive tuner Arena ties
+  // contributed compute + the one-vote-per-identity ballot to the same owner. The
+  // server maps owner -> a testnet wallet, so earnings accrue per-person. Without
+  // it the device is attested + record-only credited but not wallet/identity-bound.
+  // See plans/beta/competitive_tuner_arena.md and demo/myface-pwa (Claim node).
   owner: process.env.PVP_NODE_OWNER || undefined,
+  // Owner ticket (HMAC issued by the backend's /node/work-session). Sent on the
+  // queue frame and echoed on credit reports so a secured backend
+  // (node_work_token set) binds native work to this owner instead of dropping it
+  // to record-only. Empty on a dev-open backend; the wizard bootstrap injects it.
+  ownerTicket: process.env.PVP_NODE_OWNER_TICKET || undefined,
   // Friendly device name for the fleet dashboard, e.g. "jacob-4090".
   deviceLabel: process.env.PVP_NODE_DEVICE_LABEL || undefined,
   // Declared compute tier (t0..t4). If unset, the node auto-detects from the
   // warm-up benchmark (see engine.ts). Used to compute-scale the mint amount.
   capabilityTier: tier("PVP_NODE_TIER"),
+
+  // CHAT-DEDICATED posture: declare chatOnly on the queue frame so the relay
+  // never pairs or seed-matches this node; it parks WAITING purely to serve
+  // prioritized chat (Ask-Faice / investor widget). The per-node counterpart
+  // of the relay-wide PVP_SEED_AFTER_SECONDS=86400 lever investor-chat-up.sh
+  // uses — needed when joining a SHARED relay whose seed timer must stay live
+  // for contributor devices (the AWS box). Requires the Ollama engine to
+  // actually be claimable (scripted nodes never offer chatCapable).
+  chatOnly: process.env.PVP_NODE_CHAT_ONLY === "1" || process.env.PVP_NODE_CHAT_ONLY === "true",
 
   // Pacing. Small pause before each turn + between matches keeps a farm of
   // spare devices from hammering the relay (and the judge) needlessly.

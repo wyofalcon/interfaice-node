@@ -52,6 +52,7 @@ matches, and appears on the fleet board with its hardware, tier, and contributio
 | `PVP_NODE_SERVER` | the hosted relay | Relay `wss://` endpoint. |
 | `PVP_NODE_TOKEN` | (required) | Your join token (from the operator / Join page). |
 | `PVP_NODE_OWNER` | unset | Friendly handle so your device is grouped on the board. |
+| `PVP_NODE_OWNER_TICKET` | unset | Ticket from the app's Node tab; binds this machine's verified work to your account. |
 | `PVP_NODE_DEVICE_LABEL` | hostname | Friendly device name. |
 | `PVP_NODE_ENGINE` | `auto` | `auto` / `scripted` / `ollama`. |
 | `PVP_NODE_MATCHES` | `0` | Matches before stopping; 0 = until Ctrl-C. |
