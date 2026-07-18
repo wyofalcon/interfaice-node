@@ -128,5 +128,45 @@ upsert_env PVP_NODE_OWNER_TICKET "${PVP_NODE_OWNER_TICKET:-}"
 # pointing at it; empty falls back to the client's baked-in default.
 upsert_env PVP_NODE_SERVER "${PVP_NODE_SERVER:-}"
 
+# ---- optional GPU inference (Ollama) ----------------------------------------
+# An NVIDIA GPU turns this node into a real inference worker (chat serving
+# needs a live model; scripted mode still earns self-play). On GPU machines
+# this installs Ollama and pulls a VRAM-sized model automatically; skip the
+# whole block with PVP_NODE_NO_OLLAMA=1.
+setup_ollama() {
+  [ "${PVP_NODE_NO_OLLAMA:-0}" = "1" ] && return 0
+  local url="${OLLAMA_URL:-http://localhost:11434}"
+  if ! curl -fsS --max-time 2 "$url/api/tags" >/dev/null 2>&1; then
+    have nvidia-smi || return 0   # no NVIDIA GPU: stay scripted
+    if ! have ollama; then
+      say "NVIDIA GPU found — installing Ollama (local inference)..."
+      curl -fsSL https://ollama.com/install.sh | sh || { warn "Ollama install failed; running scripted."; return 0; }
+    fi
+    if ! curl -fsS --max-time 2 "$url/api/tags" >/dev/null 2>&1; then
+      say "Starting the Ollama service..."
+      (setsid nohup ollama serve >/dev/null 2>&1 &) || true
+      for _ in $(seq 1 15); do
+        curl -fsS --max-time 2 "$url/api/tags" >/dev/null 2>&1 && break
+        sleep 1
+      done
+    fi
+  fi
+  curl -fsS --max-time 2 "$url/api/tags" >/dev/null 2>&1 || { warn "Ollama not reachable; running scripted."; return 0; }
+  # Model by VRAM: >=16 GB runs the same 14B the founder anchor node serves.
+  local model="gemma3:1b" vram=0
+  if have nvidia-smi; then
+    vram="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ' || echo 0)"
+    [ "${vram:-0}" -ge 16000 ] 2>/dev/null && model="qwen2.5:14b-instruct-q4_K_M"
+  fi
+  model="${OLLAMA_MODEL:-$model}"
+  if ! curl -fsS "$url/api/tags" 2>/dev/null | grep -q "$model"; then
+    say "Pulling $model (one-time download; this can take a few minutes)..."
+    ollama pull "$model" || { warn "Model pull failed; running scripted."; return 0; }
+  fi
+  upsert_env OLLAMA_MODEL "$model"
+  say "Local inference ready: $model"
+}
+setup_ollama
+
 say "Starting your node — Ctrl-C to stop. You'll appear on the fleet board shortly."
 exec npm start

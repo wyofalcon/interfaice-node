@@ -98,5 +98,51 @@ Set-EnvVar 'PVP_NODE_OWNER_TICKET' $env:PVP_NODE_OWNER_TICKET
 # pointing at it; empty falls back to the client's baked-in default.
 Set-EnvVar 'PVP_NODE_SERVER' $env:PVP_NODE_SERVER
 
+# ---- optional GPU inference (Ollama) ----------------------------------------
+# An NVIDIA GPU turns this node into a real inference worker (chat serving
+# needs a live model; scripted mode still earns self-play). On GPU machines
+# this installs Ollama and pulls a VRAM-sized model automatically; skip the
+# whole block with $env:PVP_NODE_NO_OLLAMA='1'.
+function OllamaUp($url) {
+  try { Invoke-RestMethod "$url/api/tags" -TimeoutSec 2 | Out-Null; return $true } catch { return $false }
+}
+function Setup-Ollama {
+  if ($env:PVP_NODE_NO_OLLAMA -eq '1') { return }
+  $url = if ($env:OLLAMA_URL) { $env:OLLAMA_URL } else { 'http://localhost:11434' }
+  if (-not (OllamaUp $url)) {
+    if (-not (Have 'nvidia-smi')) { return }   # no NVIDIA GPU: stay scripted
+    if (-not (Have 'ollama')) {
+      Say 'NVIDIA GPU found - installing Ollama (local inference)...'
+      try {
+        winget install -e --id Ollama.Ollama --silent --accept-source-agreements --accept-package-agreements
+        Refresh-Path
+      } catch { Write-Warning 'Ollama install failed; running scripted.'; return }
+    }
+    if (-not (OllamaUp $url)) {
+      Say 'Starting the Ollama service...'
+      try { Start-Process ollama -ArgumentList 'serve' -WindowStyle Hidden } catch { }
+      foreach ($i in 1..15) { if (OllamaUp $url) { break }; Start-Sleep 1 }
+    }
+  }
+  if (-not (OllamaUp $url)) { Write-Warning 'Ollama not reachable; running scripted.'; return }
+  # Model by VRAM: >=16 GB runs the same 14B the founder anchor node serves.
+  $model = 'gemma3:1b'
+  try {
+    $vram = [int]((nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | Select-Object -First 1).Trim())
+    if ($vram -ge 16000) { $model = 'qwen2.5:14b-instruct-q4_K_M' }
+  } catch { }
+  if (-not [string]::IsNullOrWhiteSpace($env:OLLAMA_MODEL)) { $model = $env:OLLAMA_MODEL }
+  $names = @()
+  try { $names = @((Invoke-RestMethod "$url/api/tags").models | ForEach-Object { $_.name }) } catch { }
+  if ($names -notcontains $model) {
+    Say "Pulling $model (one-time download; this can take a few minutes)..."
+    ollama pull $model
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Model pull failed; running scripted.'; return }
+  }
+  Set-EnvVar 'OLLAMA_MODEL' $model
+  Say "Local inference ready: $model"
+}
+Setup-Ollama
+
 Say "Starting your node - Ctrl-C to stop. You'll appear on the fleet board shortly."
 npm start
