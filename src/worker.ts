@@ -5,6 +5,8 @@ import { config } from "./config.js";
 import type { LineEngine } from "./engine.js";
 import type { PersonaSpec } from "./catalogs.js";
 import { hardware, hardwareTier, hardwareLabel } from "./hardware.js";
+import { lmPublicKey, serveLmJob } from "./lm-serve.js";
+import { serveSfxJob } from "./sfx-serve.js";
 
 // One worker = one seat in one relay-brokered match at a time. A connection to
 // the pvp-server /match WS lives exactly one match (the server never re-queues
@@ -150,6 +152,15 @@ export class MatchWorker {
             chatCapable: typeof this.engine.chatCompletion === "function",
             // Chat-dedicated: relay parks this node WAITING (no pairing/seeding).
             chatOnly: config.chatOnly,
+            // Concierge node-LM lane: offered only when this node really
+            // infers AND holds a serving keypair (initLmServing ran). The
+            // published key is what the assigned device seals its scrubbed
+            // turn to, so no key means no offer — the lane can never silently
+            // degrade to plaintext.
+            lmCapable: config.lmServing && typeof this.engine.chatCompletion === "function" && Boolean(lmPublicKey()),
+            lmPublicKey: lmPublicKey() ?? undefined,
+            // Scene-SFX render lane (2026-08-10): CPU DSP, any node can serve.
+            sfxCapable: config.sfxServing,
           }),
         );
       });
@@ -180,6 +191,22 @@ export class MatchWorker {
             // Prioritized chat: answer one requester question; the relay then
             // re-queues this connection (a fresh "queued" frame follows).
             void this.serveChat(ws, frame);
+            break;
+          }
+          case "lm_job": {
+            // Concierge node-LM: one sealed pilot turn from a user's phone.
+            // Opened, generated, and re-sealed inside lm-serve.ts; the relay
+            // (and this switch) only ever handle ciphertext.
+            void serveLmJob(this.engine, frame).then((reply) => {
+              if (reply && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(reply));
+            });
+            break;
+          }
+          case "sfx_job": {
+            // Scene-SFX render: an enumerated recipe in, a loopable mu-law bed
+            // out. Synchronous CPU DSP (~1s); no call text is ever in it.
+            const reply = serveSfxJob(frame);
+            if (reply && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(reply));
             break;
           }
           case "match_result": {

@@ -1,14 +1,19 @@
-# INTERFaiCE node — friends-demo one-shot bootstrap (Windows / PowerShell).
+# INTERFaiCE node — one-shot bootstrap (Windows / PowerShell).
 #
 # This is the ONLY step that runs before git + Node exist, so it is fetched and
 # run straight from a URL. It installs Git and Node LTS via winget if they are
-# missing, then clones the node client, installs it, sets your join token, and
-# starts it.
+# missing, clones the node client, installs it, writes your join details, sets
+# up local inference when this PC has an NVIDIA GPU, and starts the node.
 #
 #   $env:PVP_NODE_TOKEN='<your-token>'; irm <raw>/join.ps1 | iex
 #
-# Friends demo only: synthetic AI-vs-AI compute, minting OFF, the DeFND credit is
-# a valueless testnet number. Nothing pays out. Ctrl-C stops your node any time.
+# The INTERFaiCE app's Node view hands you this command with your own details
+# filled in (join token, owner id, owner ticket, relay), so the node's work
+# credits YOUR account. What the node does: it serves the network's Faice
+# assistants their scrubbed plan jobs and chat turns. It only ever sees
+# de-identified text (names, numbers and addresses were replaced on the user's
+# phone before anything left it). Work earns DeFND, the network's work credit;
+# it is not cash and there is no cash-out. Ctrl-C stops your node any time.
 $ErrorActionPreference = 'Stop'
 
 $RepoUrl = 'https://github.com/wyofalcon/interfaice-node'
@@ -83,9 +88,9 @@ if ($lines -match '^PVP_NODE_TOKEN=') {
 }
 Set-Content '.env' $lines
 
-# Owner identity (optional but recommended): binds this node's verified work to
-# your INTERFaiCE account so credit accrues to you instead of staying record-only.
-# The app's "run a native node" one-liner injects these; harmless when empty.
+# Owner identity: binds this node's verified work to your INTERFaiCE account so
+# credit accrues to you instead of staying record-only. The app's Node view
+# one-liner injects these; harmless when empty.
 function Set-EnvVar($key, $val) {
   if ([string]::IsNullOrWhiteSpace($val)) { return }
   $ls = Get-Content '.env'
@@ -97,52 +102,73 @@ Set-EnvVar 'PVP_NODE_OWNER_TICKET' $env:PVP_NODE_OWNER_TICKET
 # Relay endpoint: the app injects the live public relay so a restart keeps
 # pointing at it; empty falls back to the client's baked-in default.
 Set-EnvVar 'PVP_NODE_SERVER' $env:PVP_NODE_SERVER
+Set-EnvVar 'PVP_NODE_DEVICE_LABEL' $env:PVP_NODE_DEVICE_LABEL
 
-# ---- optional GPU inference (Ollama) ----------------------------------------
-# An NVIDIA GPU turns this node into a real inference worker (chat serving
-# needs a live model; scripted mode still earns self-play). On GPU machines
-# this installs Ollama and pulls a VRAM-sized model automatically; skip the
-# whole block with $env:PVP_NODE_NO_OLLAMA='1'.
+# ---- local inference (Ollama) ----------------------------------------------
+# An NVIDIA GPU makes this a node that serves the network's PLAN jobs and chat
+# turns. The model ladder is the one the fleet measured (2026-08-11 pilot
+# bench, 2026-08-19 plan bench): llama3.1 8B q6_K on any card with ~12 GB or
+# more (a bigger card adds concurrent slots, not parameters); qwen3 4B on the
+# small cards (roughly 5-12 GB); below that the node stays on the CPU-only
+# lanes, because a slow planner is worse for the network than no planner. Skip
+# with $env:PVP_NODE_NO_OLLAMA='1'; force a model with $env:OLLAMA_MODEL.
 function OllamaUp($url) {
   try { Invoke-RestMethod "$url/api/tags" -TimeoutSec 2 | Out-Null; return $true } catch { return $false }
 }
 function Setup-Ollama {
   if ($env:PVP_NODE_NO_OLLAMA -eq '1') { return }
   $url = if ($env:OLLAMA_URL) { $env:OLLAMA_URL } else { 'http://localhost:11434' }
+  $vram = 0
+  if (Have 'nvidia-smi') {
+    try { $vram = [int]((nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | Select-Object -First 1).Trim()) } catch { $vram = 0 }
+  }
+  if ($vram -le 0) {
+    if (OllamaUp $url) { Say 'Ollama is already running here; using it as-is (set OLLAMA_MODEL to pick the model).'; return }
+    Say 'No NVIDIA GPU found: this node runs the CPU-only lanes (no local planner).'
+    return
+  }
+  $model = ''; $parallel = 1
+  if     ($vram -ge 22000) { $model = 'llama3.1:8b-instruct-q6_K'; $parallel = 4 }
+  elseif ($vram -ge 12000) { $model = 'llama3.1:8b-instruct-q6_K'; $parallel = 2 }
+  elseif ($vram -ge 7000)  { $model = 'qwen3:4b'; $parallel = 2 }
+  elseif ($vram -ge 4500)  { $model = 'qwen3:4b' }
+  if (-not [string]::IsNullOrWhiteSpace($env:OLLAMA_MODEL)) { $model = $env:OLLAMA_MODEL }
+  if ([string]::IsNullOrWhiteSpace($model)) {
+    Say "GPU memory ($vram MB) is below the planner floor; this node runs the CPU-only lanes."
+    return
+  }
   if (-not (OllamaUp $url)) {
-    if (-not (Have 'nvidia-smi')) { return }   # no NVIDIA GPU: stay scripted
     if (-not (Have 'ollama')) {
-      Say 'NVIDIA GPU found - installing Ollama (local inference)...'
+      Say "NVIDIA GPU found ($vram MB) - installing Ollama (local inference)..."
       try {
         winget install -e --id Ollama.Ollama --silent --accept-source-agreements --accept-package-agreements
         Refresh-Path
-      } catch { Write-Warning 'Ollama install failed; running scripted.'; return }
+      } catch { Write-Warning 'Ollama install failed; running the CPU-only lanes.'; return }
     }
     if (-not (OllamaUp $url)) {
-      Say 'Starting the Ollama service...'
-      try { Start-Process ollama -ArgumentList 'serve' -WindowStyle Hidden } catch { }
+      Say "Starting the Ollama service (OLLAMA_NUM_PARALLEL=$parallel)..."
+      try {
+        [Environment]::SetEnvironmentVariable('OLLAMA_NUM_PARALLEL', "$parallel", 'User')
+        $env:OLLAMA_NUM_PARALLEL = "$parallel"
+        Start-Process ollama -ArgumentList 'serve' -WindowStyle Hidden
+      } catch { }
       foreach ($i in 1..15) { if (OllamaUp $url) { break }; Start-Sleep 1 }
     }
   }
-  if (-not (OllamaUp $url)) { Write-Warning 'Ollama not reachable; running scripted.'; return }
-  # Model by VRAM: >=16 GB runs the same 14B the founder anchor node serves.
-  $model = 'gemma3:1b'
-  try {
-    $vram = [int]((nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | Select-Object -First 1).Trim())
-    if ($vram -ge 16000) { $model = 'qwen2.5:14b-instruct-q4_K_M' }
-  } catch { }
-  if (-not [string]::IsNullOrWhiteSpace($env:OLLAMA_MODEL)) { $model = $env:OLLAMA_MODEL }
+  if (-not (OllamaUp $url)) { Write-Warning 'Ollama not reachable; running the CPU-only lanes.'; return }
   $names = @()
   try { $names = @((Invoke-RestMethod "$url/api/tags").models | ForEach-Object { $_.name }) } catch { }
   if ($names -notcontains $model) {
     Say "Pulling $model (one-time download; this can take a few minutes)..."
     ollama pull $model
-    if ($LASTEXITCODE -ne 0) { Write-Warning 'Model pull failed; running scripted.'; return }
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Model pull failed; running the CPU-only lanes.'; return }
   }
   Set-EnvVar 'OLLAMA_MODEL' $model
-  Say "Local inference ready: $model"
+  Set-EnvVar 'OLLAMA_NUM_PARALLEL' "$parallel"
+  Say "Local inference ready: $model ($vram MB GPU, $parallel parallel slot(s))"
+  if ($parallel -gt 1) { Write-Host "If Ollama was already running from the tray, restart it once so OLLAMA_NUM_PARALLEL=$parallel takes effect. One slot works fine meanwhile." -ForegroundColor Yellow }
 }
 Setup-Ollama
 
-Say "Starting your node - Ctrl-C to stop. You'll appear on the fleet board shortly."
+Say 'Starting your node - Ctrl-C to stop. It appears on the fleet board within a minute; the network starts handing it work once the operator has approved your account (the app''s Node view says where you stand).'
 npm start

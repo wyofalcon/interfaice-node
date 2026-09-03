@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
-# INTERFaiCE node — friends-demo one-shot bootstrap (macOS / Linux).
+# INTERFaiCE node — one-shot bootstrap (macOS / Linux).
 #
 # This is the ONLY step that runs before git + Node exist, so it is fetched and
-# run straight from a URL. It installs git and Node 18+ if they are missing, then
-# clones the node client, installs it, sets your join token, and starts it.
+# run straight from a URL. It installs git and Node 18+ if they are missing,
+# clones the node client, installs it, writes your join details, sets up local
+# inference when this machine has a GPU, and starts the node.
 #
 #   curl -fsSL <raw>/join.sh | PVP_NODE_TOKEN=<your-token> bash
 #
-# Friends demo only: synthetic AI-vs-AI compute, minting OFF, the DeFND credit is
-# a valueless testnet number. Nothing pays out. Ctrl-C stops your node any time.
+# The INTERFaiCE app's Node view hands you this command with your own details
+# filled in (join token, owner id, owner ticket, relay), so the node's work
+# credits YOUR account. What the node does: it serves the network's Faice
+# assistants their scrubbed plan jobs and chat turns. It only ever sees
+# de-identified text (names, numbers and addresses were replaced on the user's
+# phone before anything left it). Work earns DeFND, the network's work credit;
+# it is not cash and there is no cash-out. Ctrl-C stops your node any time.
 set -euo pipefail
 
 REPO_URL="https://github.com/wyofalcon/interfaice-node"
@@ -71,7 +77,7 @@ case "$(uname -s)" in
     ensure_node_fnm
     ;;
   *)
-    die "Unsupported OS. Use the manual quickstart on the Join page."
+    die "Unsupported OS. Use the manual quickstart in the README."
     ;;
 esac
 
@@ -119,54 +125,93 @@ upsert_env() {
 }
 
 upsert_env PVP_NODE_TOKEN "$TOKEN"
-# Owner identity (optional but recommended): binds this node's verified work to
-# your INTERFaiCE account so credit accrues to you instead of staying record-only.
-# The app's "run a native node" one-liner injects these; harmless when empty.
+# Owner identity: binds this node's verified work to your INTERFaiCE account so
+# credit accrues to you instead of staying record-only. The app's Node view
+# one-liner injects these; harmless when empty.
 upsert_env PVP_NODE_OWNER "${PVP_NODE_OWNER:-}"
 upsert_env PVP_NODE_OWNER_TICKET "${PVP_NODE_OWNER_TICKET:-}"
 # Relay endpoint: the app injects the live public relay so a restart keeps
 # pointing at it; empty falls back to the client's baked-in default.
 upsert_env PVP_NODE_SERVER "${PVP_NODE_SERVER:-}"
+# A friendly name for the fleet board (hostname when empty).
+upsert_env PVP_NODE_DEVICE_LABEL "${PVP_NODE_DEVICE_LABEL:-}"
 
-# ---- optional GPU inference (Ollama) ----------------------------------------
-# An NVIDIA GPU turns this node into a real inference worker (chat serving
-# needs a live model; scripted mode still earns self-play). On GPU machines
-# this installs Ollama and pulls a VRAM-sized model automatically; skip the
-# whole block with PVP_NODE_NO_OLLAMA=1.
+# ---- local inference (Ollama) ----------------------------------------------
+# A GPU (NVIDIA, or Apple Silicon) makes this a node that serves the network's
+# PLAN jobs and chat turns. The model ladder is the one the fleet measured
+# (2026-08-11 pilot bench, 2026-08-19 plan bench): llama3.1 8B q6_K is the
+# sweet spot on any card with ~12 GB or more (a bigger card adds concurrent
+# slots, not parameters); qwen3 4B is the small-card knee (roughly 5-12 GB);
+# below that the node stays on the CPU-only lanes, because a slow planner is
+# worse for the network than no planner. Skip the whole block with
+# PVP_NODE_NO_OLLAMA=1; force a model with OLLAMA_MODEL=<tag>.
 setup_ollama() {
   [ "${PVP_NODE_NO_OLLAMA:-0}" = "1" ] && return 0
-  local url="${OLLAMA_URL:-http://localhost:11434}"
+  local url="${OLLAMA_URL:-http://localhost:11434}" gpu="" vram=0 model="" parallel=1
+  if have nvidia-smi; then
+    vram="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ' || echo 0)"
+    case "$vram" in ''|*[!0-9]*) vram=0;; esac
+    [ "$vram" -gt 0 ] && gpu="nvidia"
+  elif [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+    gpu="apple"
+    vram="$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1048576 ))"
+  fi
+  if [ -z "$gpu" ]; then
+    if curl -fsS --max-time 2 "$url/api/tags" >/dev/null 2>&1; then
+      say "Ollama is already running here; using it as-is (set OLLAMA_MODEL to pick the model)."
+      return 0
+    fi
+    say "No GPU found: this node runs the CPU-only lanes (no local planner)."
+    return 0
+  fi
+  if [ "$gpu" = "apple" ]; then
+    if   [ "$vram" -ge 24000 ]; then model="llama3.1:8b-instruct-q6_K"; parallel=2
+    elif [ "$vram" -ge 16000 ]; then model="llama3.1:8b-instruct-q6_K"
+    elif [ "$vram" -ge 8000 ];  then model="qwen3:4b"
+    fi
+  else
+    if   [ "$vram" -ge 22000 ]; then model="llama3.1:8b-instruct-q6_K"; parallel=4
+    elif [ "$vram" -ge 12000 ]; then model="llama3.1:8b-instruct-q6_K"; parallel=2
+    elif [ "$vram" -ge 7000 ];  then model="qwen3:4b"; parallel=2
+    elif [ "$vram" -ge 4500 ];  then model="qwen3:4b"
+    fi
+  fi
+  model="${OLLAMA_MODEL:-$model}"
+  if [ -z "$model" ]; then
+    say "GPU memory (${vram} MB) is below the planner floor; this node runs the CPU-only lanes."
+    return 0
+  fi
   if ! curl -fsS --max-time 2 "$url/api/tags" >/dev/null 2>&1; then
-    have nvidia-smi || return 0   # no NVIDIA GPU: stay scripted
     if ! have ollama; then
-      say "NVIDIA GPU found — installing Ollama (local inference)..."
-      curl -fsSL https://ollama.com/install.sh | sh || { warn "Ollama install failed; running scripted."; return 0; }
+      say "$gpu GPU found (${vram} MB) — installing Ollama (local inference)..."
+      if [ "$gpu" = "apple" ]; then
+        brew install ollama || { warn "Ollama install failed; running the CPU-only lanes."; return 0; }
+      else
+        curl -fsSL https://ollama.com/install.sh | sh || { warn "Ollama install failed; running the CPU-only lanes."; return 0; }
+      fi
     fi
     if ! curl -fsS --max-time 2 "$url/api/tags" >/dev/null 2>&1; then
-      say "Starting the Ollama service..."
-      (setsid nohup ollama serve >/dev/null 2>&1 &) || true
+      say "Starting the Ollama service (OLLAMA_NUM_PARALLEL=$parallel)..."
+      (OLLAMA_NUM_PARALLEL="$parallel" setsid nohup ollama serve >/dev/null 2>&1 &) || true
       for _ in $(seq 1 15); do
         curl -fsS --max-time 2 "$url/api/tags" >/dev/null 2>&1 && break
         sleep 1
       done
     fi
   fi
-  curl -fsS --max-time 2 "$url/api/tags" >/dev/null 2>&1 || { warn "Ollama not reachable; running scripted."; return 0; }
-  # Model by VRAM: >=16 GB runs the same 14B the founder anchor node serves.
-  local model="gemma3:1b" vram=0
-  if have nvidia-smi; then
-    vram="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ' || echo 0)"
-    [ "${vram:-0}" -ge 16000 ] 2>/dev/null && model="qwen2.5:14b-instruct-q4_K_M"
-  fi
-  model="${OLLAMA_MODEL:-$model}"
-  if ! curl -fsS "$url/api/tags" 2>/dev/null | grep -q "$model"; then
+  curl -fsS --max-time 2 "$url/api/tags" >/dev/null 2>&1 || { warn "Ollama not reachable; running the CPU-only lanes."; return 0; }
+  if ! curl -fsS "$url/api/tags" 2>/dev/null | grep -q "\"$model\""; then
     say "Pulling $model (one-time download; this can take a few minutes)..."
-    ollama pull "$model" || { warn "Model pull failed; running scripted."; return 0; }
+    ollama pull "$model" || { warn "Model pull failed; running the CPU-only lanes."; return 0; }
   fi
   upsert_env OLLAMA_MODEL "$model"
-  say "Local inference ready: $model"
+  upsert_env OLLAMA_NUM_PARALLEL "$parallel"
+  say "Local inference ready: $model (${vram} MB GPU, $parallel parallel slot(s))"
+  if [ "$parallel" -gt 1 ] && [ "$(uname -s)" = "Linux" ] && systemctl is-active --quiet ollama 2>/dev/null; then
+    warn "Ollama runs as a system service here; to serve $parallel requests at once, add OLLAMA_NUM_PARALLEL=$parallel to its service environment (sudo systemctl edit ollama) and restart it. One slot works fine meanwhile."
+  fi
 }
 setup_ollama
 
-say "Starting your node — Ctrl-C to stop. You'll appear on the fleet board shortly."
+say "Starting your node — Ctrl-C to stop. It appears on the fleet board within a minute; the network starts handing it work once the operator has approved your account (the app's Node view says where you stand)."
 exec npm start

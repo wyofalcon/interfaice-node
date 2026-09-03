@@ -5,6 +5,7 @@ import { resolveEngine } from "./engine.js";
 import { MatchWorker, deviceHash, IDLE_TIMEOUT_ERROR, type MatchSummary } from "./worker.js";
 import { runLabelLoop } from "./labeler.js";
 import { hardware, hardwareTier, hardwareLabel } from "./hardware.js";
+import { initLmServing } from "./lm-serve.js";
 
 // Farm runner: turns this machine into a synthetic-conversation node. Each slot
 // loops relay-brokered matches against the pvp-server, rotating curated personas
@@ -25,6 +26,18 @@ async function main() {
   const httpBase = httpOrigin(config.serverUrl);
   const posture = await fetchPosture(httpBase);
 
+  // Concierge node-LM serving key: generated before the first queue frame, so
+  // a node either advertises the lane WITH a key or never advertises it. Only
+  // for engines that really infer (a scripted node has nothing to serve).
+  let lmKey: string | null = null;
+  if (config.lmServing && typeof engine.chatCompletion === "function") {
+    try {
+      lmKey = await initLmServing();
+    } catch (e) {
+      console.warn(`[pvp-node] lm serving unavailable (${(e as Error).message})`);
+    }
+  }
+
   const resolvedTier = config.capabilityTier ?? hardwareTier ?? engine.capabilityTier ?? "(none)";
   const tierSource = config.capabilityTier ? "declared" : hardwareTier ? "auto-hardware" : engine.capabilityTier ? "benchmark" : "default";
   console.log(`[pvp-node] server   ${config.serverUrl}`);
@@ -33,6 +46,9 @@ async function main() {
   console.log(`[pvp-node] owner    ${config.owner ?? "(unbound — record-only, not wallet-routed)"}  tier=${resolvedTier} (${tierSource})`);
   console.log(`[pvp-node] role     ${config.label ? "LABELING" : config.role}  pairs=${config.pairs}  matches/worker=${config.matchesPerWorker || "∞"}`);
   console.log(`[pvp-node] device   ${deviceHash}  identity=${config.identity ?? "(none — attest-only, never mint-bound)"}`);
+  console.log(
+    `[pvp-node] lm       ${lmKey ? `serving as node:${deviceHash.slice(0, 8)} (key ${lmKey.slice(0, 12)}…, ephemeral)` : "off"}`,
+  );
 
   // Labeling compute role: annotate recorded matches instead of playing them.
   if (config.label) {

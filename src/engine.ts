@@ -37,6 +37,10 @@ export interface LineEngine {
     system: string;
     messages: { role: "user" | "assistant"; text: string }[];
     maxTokens: number;
+    /** Optional constrained decoding: "json" or a JSON schema object, passed
+     *  to Ollama's `format`. The Faice assistant's plan job sends its plan
+     *  schema (2026-08-18); a chat/voice turn sends nothing. */
+    format?: "json" | Record<string, unknown>;
   }): Promise<string>;
 }
 
@@ -145,14 +149,37 @@ export class OllamaEngine implements LineEngine {
     system: string;
     messages: { role: "user" | "assistant"; text: string }[];
     maxTokens: number;
+    format?: "json" | Record<string, unknown>;
   }): Promise<string> {
     const messages = [
       { role: "system", content: args.system.slice(0, 8000) },
       ...args.messages.map((m) => ({
         role: m.role === "assistant" ? "assistant" : "user",
-        content: String(m.text ?? "").slice(0, 500),
+        // 800 is a SAFETY BOUND, not a budget: the client owns the briefing
+        // window (pilot.js PILOT_NODE_TURN_CHARS = 600). The old 500 silently
+        // re-cut lines below the client's own cap — the device-era artifact,
+        // found 2026-08-14 when the shared 8/300 budget was split per lane.
+        content: String(m.text ?? "").slice(0, 800),
       })),
     ];
+    // Generation options. These were pinned literals here until 2026-08-17;
+    // they moved to config.ts (PVP_NODE_LM_*) so the ops Model tuner can tune
+    // the node model between bench rounds without a code edit. The DEFAULTS in
+    // config.ts are the same values that were pinned here, and the reasoning
+    // that set them lives with them there — keep_alive because a cold 8B load
+    // is ~15s against the phone's 4s turn deadline, num_ctx because an
+    // overflowing prompt is truncated head-first and silently eats the system
+    // prompt. The three sampling knobs are sent ONLY when set above 0, so an
+    // untouched node generates exactly as it did before.
+    const options: Record<string, number> = {
+      num_predict: Math.min(config.lmNumPredictMax, Math.max(16, args.maxTokens)),
+      temperature: config.lmTemperature,
+      num_ctx: config.lmNumCtx,
+    };
+    if (config.lmTopP > 0) options.top_p = config.lmTopP;
+    if (config.lmTopK > 0) options.top_k = config.lmTopK;
+    if (config.lmRepeatPenalty > 0) options.repeat_penalty = config.lmRepeatPenalty;
+
     const res = await fetch(`${this.baseUrl}/api/chat`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -160,7 +187,14 @@ export class OllamaEngine implements LineEngine {
         model: this.modelId,
         stream: false,
         messages,
-        options: { num_predict: Math.min(400, Math.max(16, args.maxTokens)), temperature: 0.4 },
+        keep_alive: config.lmKeepAlive,
+        options,
+        // Constrained decoding when the job asks for it (the assistant plan
+        // job). Absent for every other job, so a voice/chat turn is unchanged.
+        ...(args.format ? { format: args.format } : {}),
+        // Thinking off for the families that think (config.lmThink): a
+        // thinking model given a 320-token plan budget returns nothing.
+        ...(thinkOff(this.modelId) ? { think: false } : {}),
       }),
       signal: AbortSignal.timeout(config.ollamaTimeoutMs),
     });
@@ -169,6 +203,15 @@ export class OllamaEngine implements LineEngine {
     const text = body.message?.content ?? "";
     return text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim().slice(0, 4000);
   }
+}
+
+/** Whether to send Ollama `think:false` for this model (config.lmThink).
+ *  "auto" = only the families known to think; "off" = always; "leave" = never. */
+const THINKING_FAMILIES = /^(qwen3|deepseek-r1|gpt-oss|magistral|qwq)\b/i;
+export function thinkOff(modelId: string): boolean {
+  if (config.lmThink === "leave") return false;
+  if (config.lmThink === "off") return true;
+  return THINKING_FAMILIES.test(String(modelId || "").trim());
 }
 
 // Strip reasoning tags, stage directions, and wrapper quotes; collapse to one

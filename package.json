@@ -1,7 +1,7 @@
 {
   "name": "interfaice-node",
   "version": "0.1.0",
-  "description": "INTERFaiCE node client: turn a spare desktop into a synthetic-conversation worker for the fraud-defense compute fleet.",
+  "description": "INTERFaiCE node client: turn a spare computer into a node that serves the network's Faice assistants their de-identified plan jobs and chat turns, bound to your own account.",
   "type": "module",
   "engines": {
     "node": ">=18"

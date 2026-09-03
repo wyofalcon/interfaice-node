@@ -17,6 +17,19 @@ function optNum(name: string): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+// A flag whose DEFAULT is a literal in this file rather than an inverted
+// comparison. The ops model tuner reads these defaults back out of this source
+// at request time, so "unset" can be shown as the value the node is actually
+// running at instead of "not established" — it cannot do that with a
+// `!== "0" && !== "false"` expression, which contains no default to read.
+// Semantics are unchanged: unset or empty => the fallback, "0"/"false" => false,
+// anything else => true.
+function bool(name: string, fallback: boolean): boolean {
+  const v = process.env[name];
+  if (v === undefined || v === "") return fallback;
+  return !(v === "0" || v === "false");
+}
+
 export type NodeRole = "any" | "defender" | "attacker" | "both";
 export type EngineKind = "auto" | "scripted" | "ollama";
 export type CapabilityTier = "t0" | "t1" | "t2" | "t3" | "t4";
@@ -75,6 +88,50 @@ export const config = {
   ollamaModel: process.env.OLLAMA_MODEL ?? "gemma3:1b",
   ollamaTimeoutMs: num("PVP_NODE_OLLAMA_TIMEOUT_MS", 60_000),
 
+  // --- Served-job generation knobs (engine.ts chatCompletion) --------------
+  // These shape EVERY job this node serves for someone else: the concierge
+  // call's LM turn, the screener's turn under the strict split, and relay chat
+  // jobs. They were pinned literals in engine.ts until 2026-08-17; they are env
+  // knobs now so the ops Model tuner can tune the node model without a code
+  // edit, which is what the concierge call bench needs (one variable a round).
+  // The self-play line path (engine.ts generateLine) keeps its own pinned
+  // sampling and is deliberately NOT wired here — self-play is parked scope.
+  //
+  // Every default below is the exact value that was pinned in engine.ts, so an
+  // unset key changes nothing. The tuner reads these literals back out of this
+  // file, which is how an unset key can be shown as a real running value.
+  lmTemperature: num("PVP_NODE_LM_TEMPERATURE", 0.4),
+  // 8192 holds the worst-case node brief (8000-char system + 24x600-char
+  // history + stage, ~6K tokens). Ollama's own runtime window is smaller and
+  // version-dependent, and an overflowing prompt is truncated HEAD-first,
+  // which silently eats the system prompt. Lower this only with that in view.
+  lmNumCtx: num("PVP_NODE_LM_NUM_CTX", 8192),
+  // A cold llama3.1-8B load measures ~15s against the phone's 4s turn deadline,
+  // so the model is held resident between turns. Bounded rather than -1 on
+  // purpose: this also runs on contributor machines, where pinning VRAM forever
+  // is not ours to decide.
+  lmKeepAlive: process.env.PVP_NODE_LM_KEEP_ALIVE || "30m",
+  // Hard ceiling on a served reply, above whatever budget the requester asks
+  // for. The relay's PVP_LM_MAX_TOKENS is the actual budget; this only stops a
+  // pathological request from turning one turn into a monologue.
+  lmNumPredictMax: num("PVP_NODE_LM_NUM_PREDICT_MAX", 400),
+  // Sampling knobs we do NOT send unless they are set. -1 (the default) means
+  // "leave it to the model's own Modelfile", which is the behaviour every node
+  // has had to date; sending a hand-picked value instead would quietly change
+  // generation on a lane that is being benched. Set one above 0 to override.
+  // Thinking passthrough (2026-09-03). qwen3 / deepseek-r1 / gpt-oss class
+  // models spend the whole num_predict budget on a <think> block unless told
+  // not to, and come back EMPTY (the 2026-08-19 bench's "no reply" row). "auto"
+  // sends think:false for those families only, so a model that has no thinking
+  // switch is never handed a field it might refuse; "off" sends it for every
+  // model; "leave" never sends it (the pre-2026-09-03 behavior).
+  lmThink: (["auto", "off", "leave"].includes(process.env.PVP_NODE_LM_THINK ?? "")
+    ? (process.env.PVP_NODE_LM_THINK as "auto" | "off" | "leave")
+    : "auto"),
+  lmTopP: num("PVP_NODE_LM_TOP_P", -1),
+  lmTopK: num("PVP_NODE_LM_TOP_K", -1),
+  lmRepeatPenalty: num("PVP_NODE_LM_REPEAT_PENALTY", -1),
+
   // Optional carrier-attested identity hash. Without it credit can never bind
   // to an identity (the server attests but won't Sybil-bind; see rewards.ts).
   identity: process.env.PVP_NODE_IDENTITY || undefined,
@@ -105,6 +162,17 @@ export const config = {
   // for contributor devices (the AWS box). Requires the Ollama engine to
   // actually be claimable (scripted nodes never offer chatCapable).
   chatOnly: process.env.PVP_NODE_CHAT_ONLY === "1" || process.env.PVP_NODE_CHAT_ONLY === "true",
+
+  // Concierge node-LM serving (2026-08-06 leg-split phase 2). On by default
+  // for a node that really infers: the beta fleet is four known-operator GPUs
+  // and the whole point is that a capable node takes the LM leg of a live
+  // call. Set PVP_NODE_LM=0 to sit that lane out (the node still plays and
+  // still serves chat). Serving is additionally trust-gated relay-side.
+  lmServing: bool("PVP_NODE_LM", true),
+
+  // Scene-SFX render lane (2026-08-10): pure CPU DSP, no engine or GPU needed,
+  // so it defaults ON for every node. Set PVP_NODE_SFX=0 to sit it out.
+  sfxServing: process.env.PVP_NODE_SFX !== "0" && process.env.PVP_NODE_SFX !== "false",
 
   // Pacing. Small pause before each turn + between matches keeps a farm of
   // spare devices from hammering the relay (and the judge) needlessly.
